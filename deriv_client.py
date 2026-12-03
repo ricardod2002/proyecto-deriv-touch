@@ -55,17 +55,26 @@ class DerivPublicClient:
 
                 if msg.get("msg_type") == "tick" and "tick" in msg and self._tick_callback:
                     t = msg["tick"]
-                    await self._tick_callback(
-                        t["symbol"], float(t["quote"]), int(t["epoch"])
+                    asyncio.create_task(
+                        self._safe_tick_callback(
+                            t["symbol"], float(t["quote"]), int(t["epoch"])
+                        )
                     )
         except asyncio.CancelledError:
             pass
         except Exception as exc:
-            logger.error("Error en WebSocket read_loop: %s", exc)
+            logger.error("Error en WebSocket read_loop: %r", exc)
             for fut in self._pending.values():
                 if not fut.done():
                     fut.set_exception(exc)
             self._pending.clear()
+
+    async def _safe_tick_callback(self, symbol: str, price: float, epoch: int) -> None:
+        try:
+            if self._tick_callback:
+                await self._tick_callback(symbol, price, epoch)
+        except Exception as exc:
+            logger.exception("Error procesando tick de %s: %r", symbol, exc)
 
     async def send_request(self, payload: dict, timeout: float = 12.0) -> dict:
         self._req_id += 1
@@ -110,6 +119,7 @@ class DerivPublicClient:
             "barrier": barrier_str,
         })
         if "error" in resp:
+            logger.debug("Proposal rechazado (%s, barrera %s): %s", symbol, barrier_str, resp["error"].get("message"))
             return None
         return resp.get("proposal")
 

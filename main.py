@@ -50,6 +50,7 @@ class PaperTradingBot:
         self.strategy = StrategyEngine(config.SYMBOLS)
         self.risk = RiskManager(config.RIESGO_DIARIO, config.META_DIARIA)
         self.active_trade: Optional[ActivePaperTrade] = None
+        self._opening_trade: bool = False
         self.trade_lock = asyncio.Lock()
         self.session_start = time.time()
         self.stop_event = asyncio.Event()
@@ -127,13 +128,17 @@ class PaperTradingBot:
 
         # 2. Procesar tick y evaluar señal
         signal = self.strategy.process_tick(symbol, price, epoch)
-        if signal is None:
+        if signal is None or self._opening_trade:
             return
 
         async with self.trade_lock:
-            if self.active_trade is not None or self.risk.check_day_status().closed:
+            if self.active_trade is not None or self._opening_trade or self.risk.check_day_status().closed:
                 return
-            await self._open_paper_trade(signal)
+            self._opening_trade = True
+            try:
+                await self._open_paper_trade(signal)
+            finally:
+                self._opening_trade = False
 
     async def _open_paper_trade(self, signal: Signal) -> None:
         stake = self.risk.get_next_stake(config.TARGET_NET_PAYOUT)
