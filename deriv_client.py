@@ -1,0 +1,171 @@
+import asyncio
+import json
+import logging
+from dataclasses import dataclass
+from typing import Awaitable, Callable, Dict, List, Optional
+import websockets
+import config
+
+logger = logging.getLogger("deriv_client")
+
+
+@dataclass
+class BarrierQuote:
+    barrier_offset: str      # ej. "+1.45" o "-1.45"
+    barrier_price: float     # precio exacto que debe tocar
+    ask_price: float
+    payout: float
+    net_payout_ratio: float
+
+
+class DerivPublicClient:
+    def __init__(self, url: str = config.DERIV_WS_URL):
+        self.url = url
+        self.ws = None
+        self._req_id = 0
+        self._pending: Dict[int, asyncio.Future] = {}
+        self._tick_callback: Optional[Callable[[str, float, int], Awaitable[None]]] = None
+        self._reader_task: Optional[asyncio.Task] = None
+        self._connected = asyncio.Event()
+
+    async def connect(self) -> None:
+        self.ws = await websockets.connect(self.url, ping_interval=25, ping_timeout=20)
+        self._connected.set()
+        self._reader_task = asyncio.create_task(self._read_loop())
+        logger.info("Conectado a Deriv WebSocket: %s", self.url)
+
+    async def close(self) -> None:
+        if self._reader_task:
+            self._reader_task.cancel()
+        if self.ws:
+            await self.ws.close()
+
+    def set_tick_callback(self, cb: Callable[[str, float, int], Awaitable[None]]) -> None:
+        self._tick_callback = cb
+
+    async def _read_loop(self) -> None:
+        try:
+            async for raw in self.ws:
+                msg = json.loads(raw)
+                req_id = msg.get("req_id")
+                if req_id is not None and req_id in self._pending:
+                    fut = self._pending.pop(req_id)
+                    if not fut.done():
+                        fut.set_result(msg)
+
+                if msg.get("msg_type") == "tick" and "tick" in msg and self._tick_callback:
+                    t = msg["tick"]
+                    await self._tick_callback(
+                        t["symbol"], float(t["quote"]), int(t["epoch"])
+                    )
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.error("Error en WebSocket read_loop: %s", exc)
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(exc)
+            self._pending.clear()
+
+    async def send_request(self, payload: dict, timeout: float = 12.0) -> dict:
+        self._req_id += 1
+        req_id = self._req_id
+        payload = dict(payload)
+        payload["req_id"] = req_id
+        fut = asyncio.get_running_loop().create_future()
+        self._pending[req_id] = fut
+        await self.ws.send(json.dumps(payload))
+        return await asyncio.wait_for(fut, timeout=timeout)
+
+    async def get_candles(self, symbol: str, count: int = config.CANDLE_LOOKBACK) -> List[dict]:
+        resp = await self.send_request({
+            "ticks_history": symbol,
+            "adjust_start_time": 1,
+            "count": count,
+            "end": "latest",
+            "granularity": config.CANDLE_GRANULARITY,
+            "style": "candles",
+        })
+        if "error" in resp:
+            raise RuntimeError(f"Error ticks_history {symbol}: {resp['error']['message']}")
+        return resp.get("candles", [])
+
+    async def subscribe_ticks(self, symbol: str) -> None:
+        resp = await self.send_request({"ticks": symbol, "subscribe": 1})
+        if "error" in resp:
+            raise RuntimeError(f"Error subscribe_ticks {symbol}: {resp['error']['message']}")
+
+    async def _proposal(
+        self, symbol: str, stake: float, barrier_str: str
+    ) -> Optional[dict]:
+        resp = await self.send_request({
+            "proposal": 1,
+            "amount": round(stake, 2),
+            "basis": "stake",
+            "contract_type": config.CONTRACT_TYPE,
+            "currency": "USD",
+            "duration": config.DURATION_MINUTES,
+            "duration_unit": "m",
+            "underlying_symbol": symbol,
+            "barrier": barrier_str,
+        })
+        if "error" in resp:
+            return None
+        return resp.get("proposal")
+
+    async def find_target_barrier(
+        self,
+        symbol: str,
+        direction: str,
+        entry_price: float,
+        stake: float,
+        recent_range: float,
+    ) -> Optional[BarrierQuote]:
+        """Busca mediante búsqueda binaria la barrera real de Deriv que da ~1.6x de pago neto."""
+        sign = "+" if direction == "UP" else "-"
+        # Estimar rango inicial de barrera proporcional a la volatilidad reciente
+        base_step = max(recent_range * 0.25, entry_price * 0.0005)
+        low_off = base_step * 0.15
+        high_off = base_step * 4.0
+
+        best: Optional[BarrierQuote] = None
+        best_diff = float("inf")
+
+        for _ in range(7):
+            mid = (low_off + high_off) / 2.0
+            barrier_str = f"{sign}{mid:.4f}"
+            prop = await self._proposal(symbol, stake, barrier_str)
+
+            if prop is None:
+                # Barrera demasiado grande o inválida -> acortar extremo superior
+                high_off = mid * 0.7
+                continue
+
+            ask = float(prop["ask_price"])
+            payout = float(prop["payout"])
+            net_ratio = (payout - ask) / ask if ask > 0 else 0.0
+            diff = abs(net_ratio - config.TARGET_NET_PAYOUT)
+
+            spot = float(prop.get("spot", entry_price))
+            barrier_price = spot + mid if direction == "UP" else spot - mid
+
+            if diff < best_diff:
+                best_diff = diff
+                best = BarrierQuote(
+                    barrier_offset=barrier_str,
+                    barrier_price=barrier_price,
+                    ask_price=ask,
+                    payout=payout,
+                    net_payout_ratio=round(net_ratio, 4),
+                )
+
+            if diff <= config.PAYOUT_TOLERANCE:
+                break
+
+            # A mayor distancia de barrera, mayor pago neto
+            if net_ratio < config.TARGET_NET_PAYOUT:
+                low_off = mid
+            else:
+                high_off = mid
+
+        return best
