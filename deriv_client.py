@@ -27,6 +27,7 @@ class DerivPublicClient:
         self._tick_callback: Optional[Callable[[str, float, int], Awaitable[None]]] = None
         self._reader_task: Optional[asyncio.Task] = None
         self._connected = asyncio.Event()
+        self.pip_sizes: Dict[str, int] = {}
 
     async def connect(self) -> None:
         self.ws = await websockets.connect(self.url, ping_interval=25, ping_timeout=20)
@@ -55,6 +56,8 @@ class DerivPublicClient:
 
                 if msg.get("msg_type") == "tick" and "tick" in msg and self._tick_callback:
                     t = msg["tick"]
+                    if "pip_size" in t:
+                        self.pip_sizes[t["symbol"]] = int(t["pip_size"])
                     asyncio.create_task(
                         self._safe_tick_callback(
                             t["symbol"], float(t["quote"]), int(t["epoch"])
@@ -106,7 +109,7 @@ class DerivPublicClient:
 
     async def _proposal(
         self, symbol: str, stake: float, barrier_str: str
-    ) -> Optional[dict]:
+    ) -> tuple[Optional[dict], Optional[str]]:
         resp = await self.send_request({
             "proposal": 1,
             "amount": round(stake, 2),
@@ -119,9 +122,10 @@ class DerivPublicClient:
             "barrier": barrier_str,
         })
         if "error" in resp:
-            logger.debug("Proposal rechazado (%s, barrera %s): %s", symbol, barrier_str, resp["error"].get("message"))
-            return None
-        return resp.get("proposal")
+            err_msg = resp["error"].get("message", str(resp["error"]))
+            logger.warning("Proposal rechazado (%s, barrera %s): %s", symbol, barrier_str, err_msg)
+            return None, err_msg
+        return resp.get("proposal"), None
 
     async def find_target_barrier(
         self,
@@ -133,22 +137,35 @@ class DerivPublicClient:
     ) -> Optional[BarrierQuote]:
         """Busca mediante búsqueda binaria la barrera real de Deriv que da ~1.6x de pago neto."""
         sign = "+" if direction == "UP" else "-"
+        decimals = self.pip_sizes.get(symbol, 2)
+        min_step = 10 ** (-decimals)
+
         # Estimar rango inicial de barrera proporcional a la volatilidad reciente
-        base_step = max(recent_range * 0.25, entry_price * 0.0005)
-        low_off = base_step * 0.15
+        base_step = max(recent_range * 0.25, entry_price * 0.0005, min_step * 5)
+        low_off = max(base_step * 0.10, min_step)
         high_off = base_step * 4.0
 
         best: Optional[BarrierQuote] = None
         best_diff = float("inf")
 
-        for _ in range(7):
-            mid = (low_off + high_off) / 2.0
-            barrier_str = f"{sign}{mid:.4f}"
-            prop = await self._proposal(symbol, stake, barrier_str)
+        for _ in range(9):
+            mid = round((low_off + high_off) / 2.0, decimals)
+            if mid <= 0:
+                mid = min_step
+            barrier_str = f"{sign}{mid:.{decimals}f}"
+            prop, err_msg = await self._proposal(symbol, stake, barrier_str)
 
             if prop is None:
-                # Barrera demasiado grande o inválida -> acortar extremo superior
-                high_off = mid * 0.7
+                msg_low = (err_msg or "").lower()
+                if any(k in msg_low for k in ("too close", "greater", "minimum", "at least")):
+                    low_off = mid * 1.3
+                    if low_off >= high_off:
+                        high_off = low_off * 2.5
+                elif any(k in msg_low for k in ("too far", "less", "maximum", "exceed")):
+                    high_off = mid * 0.7
+                else:
+                    # Error de formato o parámetro distinto -> no insistir 9 veces
+                    break
                 continue
 
             ask = float(prop["ask_price"])
@@ -175,6 +192,8 @@ class DerivPublicClient:
             # A mayor distancia de barrera, mayor pago neto
             if net_ratio < config.TARGET_NET_PAYOUT:
                 low_off = mid
+                if high_off - low_off < min_step * 2:
+                    high_off = mid * 1.8
             else:
                 high_off = mid
 
