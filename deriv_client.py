@@ -26,16 +26,24 @@ class DerivPublicClient:
         self._pending: Dict[int, asyncio.Future] = {}
         self._tick_callback: Optional[Callable[[str, float, int], Awaitable[None]]] = None
         self._reader_task: Optional[asyncio.Task] = None
+        self._keepalive_task: Optional[asyncio.Task] = None
         self._connected = asyncio.Event()
+        self._closing = False
+        self._subscribed_symbols: List[str] = []
         self.pip_sizes: Dict[str, int] = {}
 
     async def connect(self) -> None:
+        self._closing = False
         self.ws = await websockets.connect(self.url, ping_interval=25, ping_timeout=20)
         self._connected.set()
         self._reader_task = asyncio.create_task(self._read_loop())
+        self._keepalive_task = asyncio.create_task(self._keepalive_loop())
         logger.info("Conectado a Deriv WebSocket: %s", self.url)
 
     async def close(self) -> None:
+        self._closing = True
+        if self._keepalive_task:
+            self._keepalive_task.cancel()
         if self._reader_task:
             self._reader_task.cancel()
         if self.ws:
@@ -44,33 +52,63 @@ class DerivPublicClient:
     def set_tick_callback(self, cb: Callable[[str, float, int], Awaitable[None]]) -> None:
         self._tick_callback = cb
 
-    async def _read_loop(self) -> None:
+    async def _keepalive_loop(self) -> None:
+        """Envía {"ping": 1} cada 25s para que Deriv nunca cierre la conexión por inactividad."""
         try:
-            async for raw in self.ws:
-                msg = json.loads(raw)
-                req_id = msg.get("req_id")
-                if req_id is not None and req_id in self._pending:
-                    fut = self._pending.pop(req_id)
-                    if not fut.done():
-                        fut.set_result(msg)
-
-                if msg.get("msg_type") == "tick" and "tick" in msg and self._tick_callback:
-                    t = msg["tick"]
-                    if "pip_size" in t:
-                        self.pip_sizes[t["symbol"]] = int(t["pip_size"])
-                    asyncio.create_task(
-                        self._safe_tick_callback(
-                            t["symbol"], float(t["quote"]), int(t["epoch"])
-                        )
-                    )
+            while not self._closing:
+                await asyncio.sleep(25)
+                if self._connected.is_set() and self.ws is not None:
+                    try:
+                        await self.ws.send(json.dumps({"ping": 1}))
+                    except Exception:
+                        pass
         except asyncio.CancelledError:
             pass
-        except Exception as exc:
-            logger.error("Error en WebSocket read_loop: %r", exc)
-            for fut in self._pending.values():
-                if not fut.done():
-                    fut.set_exception(exc)
-            self._pending.clear()
+
+    async def _read_loop(self) -> None:
+        while not self._closing:
+            try:
+                async for raw in self.ws:
+                    msg = json.loads(raw)
+                    req_id = msg.get("req_id")
+                    if req_id is not None and req_id in self._pending:
+                        fut = self._pending.pop(req_id)
+                        if not fut.done():
+                            fut.set_result(msg)
+
+                    if msg.get("msg_type") == "tick" and "tick" in msg and self._tick_callback:
+                        t = msg["tick"]
+                        if "pip_size" in t:
+                            self.pip_sizes[t["symbol"]] = int(t["pip_size"])
+                        asyncio.create_task(
+                            self._safe_tick_callback(
+                                t["symbol"], float(t["quote"]), int(t["epoch"])
+                            )
+                        )
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                self._connected.clear()
+                for fut in self._pending.values():
+                    if not fut.done():
+                        fut.set_exception(exc)
+                self._pending.clear()
+
+                if self._closing:
+                    return
+
+                logger.warning("WebSocket desconectado (%r). Reconectando en 3s...", exc)
+                await asyncio.sleep(3)
+                try:
+                    self.ws = await websockets.connect(self.url, ping_interval=25, ping_timeout=20)
+                    self._connected.set()
+                    logger.info("Reconectado a Deriv WebSocket. Resuscribiendo %d mercados...", len(self._subscribed_symbols))
+                    for sym in list(self._subscribed_symbols):
+                        await self.ws.send(json.dumps({"ticks": sym, "subscribe": 1}))
+                        await asyncio.sleep(0.08)
+                except Exception as rec_exc:
+                    logger.error("Error al reconectar: %r", rec_exc)
+                    await asyncio.sleep(5)
 
     async def _safe_tick_callback(self, symbol: str, price: float, epoch: int) -> None:
         try:
@@ -80,6 +118,7 @@ class DerivPublicClient:
             logger.exception("Error procesando tick de %s: %r", symbol, exc)
 
     async def send_request(self, payload: dict, timeout: float = 12.0) -> dict:
+        await asyncio.wait_for(self._connected.wait(), timeout=timeout)
         self._req_id += 1
         req_id = self._req_id
         payload = dict(payload)
@@ -106,6 +145,8 @@ class DerivPublicClient:
         resp = await self.send_request({"ticks": symbol, "subscribe": 1})
         if "error" in resp:
             raise RuntimeError(f"Error subscribe_ticks {symbol}: {resp['error']['message']}")
+        if symbol not in self._subscribed_symbols:
+            self._subscribed_symbols.append(symbol)
 
     async def _proposal(
         self, symbol: str, stake: float, barrier_str: str
