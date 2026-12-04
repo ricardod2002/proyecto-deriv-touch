@@ -5,6 +5,7 @@ from typing import List, Tuple
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 import requests
 import config
 from strategy import Candle
@@ -24,12 +25,16 @@ def generate_trade_chart_base64(
     attempt: int,
     stake: float,
     pnl_trade: float,
+    rsi: float = 0.0,
 ) -> str:
     fig, ax = plt.subplots(figsize=(10, 5), dpi=110)
     fig.patch.set_facecolor("#11161d")
     ax.set_facecolor("#11161d")
 
-    plot_candles = candles[-30:]
+    all_closes = [c.close for c in candles]
+    plot_count = min(35, len(candles))
+    start_idx = len(candles) - plot_count
+    plot_candles = candles[start_idx:]
     n_candles = len(plot_candles)
 
     # Dibujar velas japonesas
@@ -39,6 +44,25 @@ def generate_trade_chart_base64(
         body_low = min(c.open, c.close)
         body_h = max(abs(c.close - c.open), 1e-6)
         ax.bar(idx, body_h, bottom=body_low, width=0.6, color=color, edgecolor=color)
+
+    # Dibujar Bandas de Bollinger (20, 2.5) sobre las velas
+    bb_x, bb_up, bb_mid, bb_lo = [], [], [], []
+    for idx in range(n_candles):
+        full_i = start_idx + idx
+        if full_i + 1 >= config.BB_PERIOD:
+            win = np.array(all_closes[full_i + 1 - config.BB_PERIOD: full_i + 1], dtype=float)
+            m = float(np.mean(win))
+            s = float(np.std(win, ddof=0))
+            bb_x.append(idx)
+            bb_mid.append(m)
+            bb_up.append(m + config.BB_STD_DEV * s)
+            bb_lo.append(m - config.BB_STD_DEV * s)
+
+    if bb_x:
+        ax.plot(bb_x, bb_up, color="#ffa726", linestyle="--", linewidth=1.2, label=f"BB Superior ({config.BB_PERIOD}, {config.BB_STD_DEV})")
+        ax.plot(bb_x, bb_mid, color="#78909c", linestyle=":", linewidth=1.0, label="BB Media")
+        ax.plot(bb_x, bb_lo, color="#ffa726", linestyle="--", linewidth=1.2, label="BB Inferior")
+        ax.fill_between(bb_x, bb_lo, bb_up, color="#ffa726", alpha=0.06)
 
     # Trayectoria de ticks durante los 2 minutos del contrato
     if trade_ticks:
@@ -52,17 +76,15 @@ def generate_trade_chart_base64(
         ax.scatter([n_candles - 1], [entry_price], color="#ffeb3b", s=60, zorder=6, label=f"Entrada: {entry_price:.4f}")
         max_x = n_candles + 2
 
-    # Líneas horizontales: Piso/Techo y Barrera
-    lvl_label = "Piso detectado" if direction == "UP" else "Techo detectado"
-    ax.axhline(level_price, color="#ffa726", linestyle="--", linewidth=1.3, label=f"{lvl_label}: {level_price:.4f}")
+    # Línea de Barrera Touch
     ax.axhline(barrier_price, color="#ab47bc", linestyle="-.", linewidth=1.5, label=f"Barrera Touch: {barrier_price:.4f}")
 
     result_txt = "GANADA" if won else "PERDIDA"
     title_color = "#00e676" if won else "#ff5252"
     ax.set_title(
-        f"{symbol} | TOUCH {direction} | Intento {attempt}/4 | Stake ${stake:.2f} | {result_txt} ({pnl_trade:+.2f}$)",
+        f"{symbol} | TOUCH {direction} | RSI {rsi:.1f} | Intento {attempt}/4 | Stake ${stake:.2f} | {result_txt} ({pnl_trade:+.2f}$)",
         color=title_color,
-        fontsize=11,
+        fontsize=10.5,
         fontweight="bold",
         pad=10,
     )

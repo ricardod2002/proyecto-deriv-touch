@@ -30,13 +30,15 @@ TRAILING_LEVELS = [
     (0.80, 0.50),  # Al +80% de la meta -> stop sube a +50% de la meta
 ]
 
-# --- Estrategia de pisos y techos extremos ---
+# --- Estrategia matemática: Bandas de Bollinger Extremas + RSI ---
 CANDLE_GRANULARITY = 60        # Velas de 1 minuto (60s)
-CANDLE_LOOKBACK = 45           # Cantidad de velas recientes para buscar extremos
-MIN_ZONE_TOUCHES = 2           # Mínimo de toques/mechas previas en el piso o techo
-ZONE_TOLERANCE_RATIO = 0.04    # Tolerancia de zona (4% del rango reciente)
-EXTREME_BAND_RATIO = 0.15      # El nivel debe estar en el 15% más bajo o más alto del rango
-LEVEL_COOLDOWN_SECONDS = 90    # Enfriamiento por símbolo tras operar
+CANDLE_LOOKBACK = 60           # Velas recientes para calcular indicadores con precisión
+BB_PERIOD = 20                 # Periodo de Bandas de Bollinger
+BB_STD_DEV = 2.5               # Desviación estándar extrema (2.5σ)
+RSI_PERIOD = 14                # Periodo del RSI
+RSI_OVERSOLD = 25.0            # RSI <= 25 + Banda Inferior -> Touch ARRIBA
+RSI_OVERBOUGHT = 75.0          # RSI >= 75 + Banda Superior -> Touch ABAJO
+LEVEL_COOLDOWN_SECONDS = 120   # Enfriamiento por símbolo tras operar
 
 # --- Horario y límites de sesión ---
 CARACAS_UTC_OFFSET = -4        # UTC-4 (Venezuela)

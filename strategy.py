@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 import time
+import numpy as np
 import config
 
 
@@ -18,9 +19,28 @@ class Signal:
     symbol: str
     direction: str      # "UP" (+barrera) o "DOWN" (-barrera)
     entry_price: float
-    level_price: float
-    touches: int
+    level_price: float  # Banda de Bollinger tocada (inferior o superior)
+    rsi: float
     timestamp: float
+
+
+def compute_rsi(closes: List[float], period: int = config.RSI_PERIOD) -> Optional[float]:
+    if len(closes) < period + 1:
+        return None
+    diffs = np.diff(np.array(closes[-(period + 15):], dtype=float))
+    gains = np.where(diffs > 0, diffs, 0.0)
+    losses = np.where(diffs < 0, -diffs, 0.0)
+
+    avg_gain = float(np.mean(gains[:period]))
+    avg_loss = float(np.mean(losses[:period]))
+    for i in range(period, len(gains)):
+        avg_gain = (avg_gain * (period - 1) + float(gains[i])) / period
+        avg_loss = (avg_loss * (period - 1) + float(losses[i])) / period
+
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
 
 
 class SymbolMarketState:
@@ -29,10 +49,6 @@ class SymbolMarketState:
         self.candles: List[Candle] = []
         self.last_price: Optional[float] = None
         self.last_epoch: Optional[int] = None
-        self.floor_level: Optional[float] = None
-        self.floor_touches: int = 0
-        self.ceiling_level: Optional[float] = None
-        self.ceiling_touches: int = 0
         self.cooldown_until: float = 0.0
 
     def load_history(self, raw_candles: List[dict]) -> None:
@@ -49,69 +65,8 @@ class SymbolMarketState:
         if self.candles:
             self.last_price = self.candles[-1].close
             self.last_epoch = self.candles[-1].epoch
-        self._recalculate_levels()
-
-    def _recalculate_levels(self) -> None:
-        # Solo usamos velas ya cerradas (excluimos la vela en formación)
-        closed = self.candles[:-1] if len(self.candles) > 1 else self.candles
-        if len(closed) < 10:
-            self.floor_level = None
-            self.ceiling_level = None
-            return
-
-        lows = [c.low for c in closed]
-        highs = [c.high for c in closed]
-        min_low = min(lows)
-        max_high = max(highs)
-        price_range = max_high - min_low
-        if price_range <= 0:
-            return
-
-        tol = price_range * config.ZONE_TOLERANCE_RATIO
-        low_band_limit = min_low + price_range * config.EXTREME_BAND_RATIO
-        high_band_limit = max_high - price_range * config.EXTREME_BAND_RATIO
-
-        # Buscar pivotes/mechas de piso en la zona extrema inferior
-        pivot_lows = []
-        for i in range(1, len(closed) - 1):
-            c = closed[i]
-            if c.low <= low_band_limit and c.low <= closed[i - 1].low and c.low <= closed[i + 1].low:
-                pivot_lows.append(c.low)
-
-        best_floor = None
-        best_floor_touches = 0
-        for lvl in pivot_lows:
-            touches = sum(1 for c in closed if abs(c.low - lvl) <= tol)
-            if touches >= config.MIN_ZONE_TOUCHES and (
-                touches > best_floor_touches or (touches == best_floor_touches and (best_floor is None or lvl < best_floor))
-            ):
-                best_floor = lvl
-                best_floor_touches = touches
-
-        # Buscar pivotes/mechas de techo en la zona extrema superior
-        pivot_highs = []
-        for i in range(1, len(closed) - 1):
-            c = closed[i]
-            if c.high >= high_band_limit and c.high >= closed[i - 1].high and c.high >= closed[i + 1].high:
-                pivot_highs.append(c.high)
-
-        best_ceiling = None
-        best_ceiling_touches = 0
-        for lvl in pivot_highs:
-            touches = sum(1 for c in closed if abs(c.high - lvl) <= tol)
-            if touches >= config.MIN_ZONE_TOUCHES and (
-                touches > best_ceiling_touches or (touches == best_ceiling_touches and (best_ceiling is None or lvl > best_ceiling))
-            ):
-                best_ceiling = lvl
-                best_ceiling_touches = touches
-
-        self.floor_level = best_floor
-        self.floor_touches = best_floor_touches
-        self.ceiling_level = best_ceiling
-        self.ceiling_touches = best_ceiling_touches
 
     def on_tick(self, price: float, epoch: int) -> Optional[Signal]:
-        prev_price = self.last_price
         self.last_price = price
         self.last_epoch = epoch
 
@@ -121,36 +76,55 @@ class SymbolMarketState:
             self.candles.append(Candle(bucket, price, price, price, price))
             if len(self.candles) > config.CANDLE_LOOKBACK:
                 self.candles = self.candles[-config.CANDLE_LOOKBACK:]
-            self._recalculate_levels()
         else:
             cur = self.candles[-1]
             cur.high = max(cur.high, price)
             cur.low = min(cur.low, price)
             cur.close = price
 
-        if prev_price is None or time.time() < self.cooldown_until:
+        if time.time() < self.cooldown_until:
             return None
 
-        # Disparo instantáneo por tick (sin esperar cierre de vela)
-        if self.floor_level is not None and prev_price > self.floor_level >= price:
+        # Necesitamos al menos BB_PERIOD velas para calcular Bollinger y RSI
+        if len(self.candles) < max(config.BB_PERIOD, config.RSI_PERIOD + 2):
+            return None
+
+        closes = [c.close for c in self.candles]
+        window = np.array(closes[-config.BB_PERIOD:], dtype=float)
+        mid = float(np.mean(window))
+        std = float(np.std(window, ddof=0))
+        if std <= 0:
+            return None
+
+        upper_band = mid + config.BB_STD_DEV * std
+        lower_band = mid - config.BB_STD_DEV * std
+
+        rsi = compute_rsi(closes, config.RSI_PERIOD)
+        if rsi is None:
+            return None
+
+        # Disparo instantáneo por tick en extremos matemáticos:
+        # 1. Tick toca/rompe Banda Inferior + RSI <= 25 -> Touch ARRIBA (+barrera)
+        if price <= lower_band and rsi <= config.RSI_OVERSOLD:
             self.cooldown_until = time.time() + config.LEVEL_COOLDOWN_SECONDS
             return Signal(
                 symbol=self.symbol,
                 direction="UP",
                 entry_price=price,
-                level_price=self.floor_level,
-                touches=self.floor_touches,
+                level_price=lower_band,
+                rsi=round(rsi, 1),
                 timestamp=time.time(),
             )
 
-        if self.ceiling_level is not None and prev_price < self.ceiling_level <= price:
+        # 2. Tick toca/rompe Banda Superior + RSI >= 75 -> Touch ABAJO (-barrera)
+        if price >= upper_band and rsi >= config.RSI_OVERBOUGHT:
             self.cooldown_until = time.time() + config.LEVEL_COOLDOWN_SECONDS
             return Signal(
                 symbol=self.symbol,
                 direction="DOWN",
                 entry_price=price,
-                level_price=self.ceiling_level,
-                touches=self.ceiling_touches,
+                level_price=upper_band,
+                rsi=round(rsi, 1),
                 timestamp=time.time(),
             )
 

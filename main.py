@@ -181,9 +181,10 @@ class PaperTradingBot:
             ticks=[(int(now), signal.entry_price)],
         )
         logger.info(
-            "ENTRADA SIMULADA | %s %s | Intento %d/4 | Stake $%.2f | Entrada %.4f | Barrera %s (%.4f) | Pago %.2fx",
+            "ENTRADA SIMULADA | %s %s | RSI %.1f | Intento %d/4 | Stake $%.2f | Entrada %.4f | Barrera %s (%.4f) | Pago %.2fx",
             signal.symbol,
             signal.direction,
+            signal.rsi,
             self.risk.attempt,
             stake,
             signal.entry_price,
@@ -228,6 +229,7 @@ class PaperTradingBot:
             trade.attempt,
             trade.stake,
             pnl_trade,
+            trade.signal.rsi,
         )
         ts_str = now_ccs_str()
         img_name = f"{today_ccs_str()}_{trade.signal.symbol}_{trade.signal.direction}_{result_str}.png"
