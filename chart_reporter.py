@@ -122,3 +122,33 @@ def send_daily_summary_to_sheets(payload: dict) -> dict:
     resp = requests.post(config.APPS_SCRIPT_URL, json=body, timeout=30)
     resp.raise_for_status()
     return resp.json()
+
+
+def get_daily_state(date_str: str) -> dict | None:
+    resp = requests.post(
+        config.APPS_SCRIPT_URL,
+        json={
+            "action": "get_state",
+            "secret": config.APPS_SCRIPT_SECRET,
+            "date": date_str,
+        },
+        timeout=20,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    return data.get("state") if data.get("ok") else None
+
+
+def save_daily_state(date_str: str, state: dict) -> dict:
+    resp = requests.post(
+        config.APPS_SCRIPT_URL,
+        json={
+            "action": "save_state",
+            "secret": config.APPS_SCRIPT_SECRET,
+            "date": date_str,
+            "state": state,
+        },
+        timeout=20,
+    )
+    resp.raise_for_status()
+    return resp.json()

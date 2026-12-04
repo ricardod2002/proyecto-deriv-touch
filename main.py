@@ -8,6 +8,8 @@ from typing import List, Optional, Tuple
 import config
 from chart_reporter import (
     generate_trade_chart_base64,
+    get_daily_state,
+    save_daily_state,
     send_daily_summary_to_sheets,
     send_trade_to_sheets,
 )
@@ -56,6 +58,29 @@ class PaperTradingBot:
         self.stop_event = asyncio.Event()
 
     async def start(self) -> None:
+        today = today_ccs_str()
+        try:
+            saved = await asyncio.to_thread(get_daily_state, today)
+            if saved:
+                self.risk.load_from_dict(saved)
+                if self.risk.closed:
+                    logger.info(
+                        "El día %s ya cerró anteriormente (%s | P&L: $%.2f). Saliendo.",
+                        today,
+                        self.risk.close_reason,
+                        self.risk.pnl_daily,
+                    )
+                    return
+                logger.info(
+                    "Continuando sesión de %s | P&L: $%.2f | Intento: %d/4 | Stop Piso: $%.2f",
+                    today,
+                    self.risk.pnl_daily,
+                    self.risk.attempt,
+                    self.risk.stop_floor,
+                )
+        except Exception as exc:
+            logger.warning("No se pudo leer estado previo (iniciando limpio): %s", exc)
+
         logger.info(
             "Iniciando Proyecto Deriv Touch (PAPER TRADING) | Riesgo: $%.2f | Meta: $%.2f",
             self.risk.daily_risk,
@@ -82,10 +107,21 @@ class PaperTradingBot:
 
     async def _session_watcher(self) -> None:
         max_secs = config.MAX_SESSION_HOURS * 3600
+        last_heartbeat = time.time()
         try:
             while not self.stop_event.is_set():
                 await asyncio.sleep(1.0)
                 now = time.time()
+
+                # Latido informativo cada 30 minutos
+                if now - last_heartbeat >= 1800:
+                    last_heartbeat = now
+                    logger.info(
+                        "Bot activo escaneando 10 mercados | Ops hoy: %d | P&L Diario: $%.2f | Stop Piso: $%.2f",
+                        self.risk.total_trades,
+                        self.risk.pnl_daily,
+                        self.risk.stop_floor,
+                    )
 
                 # Si hay operación abierta y expiró el tiempo de 2 minutos sin tocar barrera -> PERDIDA
                 if self.active_trade and now >= self.active_trade.end_ts:
@@ -93,11 +129,9 @@ class PaperTradingBot:
                         if self.active_trade and time.time() >= self.active_trade.end_ts:
                             await self._close_active_trade(won=False)
 
-                # Si se superó el límite de duración de sesión y no hay operación abierta -> cerrar
+                # Si se superó el límite de duración del bloque (5.5h) y no hay operación abierta -> relevo al siguiente turno
                 if not self.active_trade and (now - self.session_start) >= max_secs:
-                    if not self.risk.closed:
-                        self.risk.closed = True
-                        self.risk.close_reason = "LIMITE_HORARIO_SESION"
+                    logger.info("Fin del bloque de %.1f horas. Guardando estado para el siguiente turno.", config.MAX_SESSION_HOURS)
                     self.stop_event.set()
         except asyncio.CancelledError:
             pass
@@ -255,12 +289,37 @@ class PaperTradingBot:
         except Exception as exc:
             logger.error("Error enviando trade a Google Sheets: %s", exc)
 
+        try:
+            await asyncio.to_thread(save_daily_state, today_ccs_str(), self.risk.to_dict())
+        except Exception as exc:
+            logger.error("Error guardando estado diario: %s", exc)
+
         status = self.risk.check_day_status()
         if status.closed:
             logger.info("Día cerrado automáticamente: %s", status.reason)
             self.stop_event.set()
 
     async def _finalize_day(self) -> None:
+        today = today_ccs_str()
+        is_last_shift = datetime.now(CCS_TZ).hour >= 22
+
+        if not self.risk.closed and is_last_shift:
+            self.risk.closed = True
+            self.risk.close_reason = "FIN_JORNADA_NOCTURNA"
+
+        try:
+            await asyncio.to_thread(save_daily_state, today, self.risk.to_dict())
+        except Exception as exc:
+            logger.error("Error guardando estado final: %s", exc)
+
+        if not self.risk.closed:
+            logger.info(
+                "Turno finalizado (día sigue abierto para el siguiente relevo) | Ops: %d | P&L: $%.2f",
+                self.risk.total_trades,
+                self.risk.pnl_daily,
+            )
+            return
+
         reason = self.risk.close_reason or "FIN_SESION"
         logger.info(
             "Resumen Diario | Ops: %d (G:%d / P:%d) | P&L Final: $%.2f | Motivo: %s",
@@ -274,7 +333,7 @@ class PaperTradingBot:
             resp = await asyncio.to_thread(
                 send_daily_summary_to_sheets,
                 {
-                    "date": today_ccs_str(),
+                    "date": today,
                     "daily_risk": self.risk.daily_risk,
                     "daily_target": self.risk.daily_target,
                     "total_trades": self.risk.total_trades,

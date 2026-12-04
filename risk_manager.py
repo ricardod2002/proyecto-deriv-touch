@@ -111,3 +111,29 @@ class RiskManager:
         self._update_trailing_stop()
         self.check_day_status()
         return pnl_trade
+
+    def to_dict(self) -> dict:
+        return {
+            "daily_risk": self.daily_risk,
+            "daily_target": self.daily_target,
+            "pnl_daily": self.pnl_daily,
+            "attempt": self.attempt,
+            "stop_floor": self.stop_floor,
+            "trailing_active": self.trailing_active,
+            "total_trades": self.total_trades,
+            "wins": self.wins,
+            "losses": self.losses,
+            "closed": self.closed,
+            "close_reason": self.close_reason,
+        }
+
+    def load_from_dict(self, data: dict) -> None:
+        self.pnl_daily = float(data.get("pnl_daily", 0.0))
+        self.attempt = int(data.get("attempt", 1))
+        self.stop_floor = float(data.get("stop_floor", -self.daily_risk))
+        self.trailing_active = bool(data.get("trailing_active", False))
+        self.total_trades = int(data.get("total_trades", 0))
+        self.wins = int(data.get("wins", 0))
+        self.losses = int(data.get("losses", 0))
+        self.closed = bool(data.get("closed", False))
+        self.close_reason = str(data.get("close_reason", ""))
