@@ -31,7 +31,9 @@ def now_ccs_str() -> str:
 
 
 def today_ccs_str() -> str:
-    return datetime.now(CCS_TZ).strftime("%Y-%m-%d")
+    """Fecha de la jornada operativa (7:00 AM hoy hasta 6:00 AM mañana = mismo día)."""
+    shifted = datetime.now(CCS_TZ) - timedelta(hours=config.SESSION_CUTOFF_HOUR_CCS)
+    return shifted.strftime("%Y-%m-%d")
 
 
 @dataclass
@@ -129,6 +131,14 @@ class PaperTradingBot:
                         if self.active_trade and time.time() >= self.active_trade.end_ts:
                             await self._close_active_trade(won=False)
 
+                # Cierre forzoso a las 6:00 AM CCS (1 hora antes del nuevo día 7:00 AM)
+                if not self.active_trade and datetime.now(CCS_TZ).hour == config.SESSION_CUTOFF_HOUR_CCS:
+                    if not self.risk.closed:
+                        self.risk.closed = True
+                        self.risk.close_reason = "FIN_JORNADA_6AM"
+                    logger.info("Son las 6:00 AM CCS (1h antes del nuevo día). Cerrando jornada.")
+                    self.stop_event.set()
+
                 # Si se superó el límite de duración del bloque (5.5h) y no hay operación abierta -> relevo al siguiente turno
                 if not self.active_trade and (now - self.session_start) >= max_secs:
                     logger.info("Fin del bloque de %.1f horas. Guardando estado para el siguiente turno.", config.MAX_SESSION_HOURS)
@@ -215,10 +225,11 @@ class PaperTradingBot:
             ticks=[(int(now), signal.entry_price)],
         )
         logger.info(
-            "ENTRADA SIMULADA | %s %s | RSI %.1f | Intento %d/4 | Stake $%.2f | Entrada %.4f | Barrera %s (%.4f) | Pago %.2fx",
+            "ENTRADA SIMULADA | %s %s | Marubozu %.1fx ATR (%.0f%%) | Intento %d/4 | Stake $%.2f | Entrada %.4f | Barrera %s (%.4f) | Pago %.2fx",
             signal.symbol,
             signal.direction,
-            signal.rsi,
+            signal.atr_mult,
+            signal.body_pct,
             self.risk.attempt,
             stake,
             signal.entry_price,
@@ -255,7 +266,7 @@ class PaperTradingBot:
             trade.signal.symbol,
             trade.signal.direction,
             trade.candles_snapshot,
-            trade.signal.level_price,
+            trade.signal.ema20,
             trade.signal.entry_price,
             trade.quote.barrier_price,
             trade.ticks,
@@ -263,7 +274,8 @@ class PaperTradingBot:
             trade.attempt,
             trade.stake,
             pnl_trade,
-            trade.signal.rsi,
+            trade.signal.atr_mult,
+            trade.signal.body_pct,
         )
         ts_str = now_ccs_str()
         img_name = f"{today_ccs_str()}_{trade.signal.symbol}_{trade.signal.direction}_{result_str}.png"
@@ -301,11 +313,11 @@ class PaperTradingBot:
 
     async def _finalize_day(self) -> None:
         today = today_ccs_str()
-        is_last_shift = datetime.now(CCS_TZ).hour >= 22
+        is_cutoff = datetime.now(CCS_TZ).hour == config.SESSION_CUTOFF_HOUR_CCS
 
-        if not self.risk.closed and is_last_shift:
+        if not self.risk.closed and is_cutoff:
             self.risk.closed = True
-            self.risk.close_reason = "FIN_JORNADA_NOCTURNA"
+            self.risk.close_reason = "FIN_JORNADA_6AM"
 
         try:
             await asyncio.to_thread(save_daily_state, today, self.risk.to_dict())

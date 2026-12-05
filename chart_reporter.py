@@ -17,7 +17,7 @@ def generate_trade_chart_base64(
     symbol: str,
     direction: str,
     candles: List[Candle],
-    level_price: float,
+    ema20_val: float,
     entry_price: float,
     barrier_price: float,
     trade_ticks: List[Tuple[int, float]],
@@ -25,13 +25,14 @@ def generate_trade_chart_base64(
     attempt: int,
     stake: float,
     pnl_trade: float,
-    rsi: float = 0.0,
+    atr_mult: float = 0.0,
+    body_pct: float = 0.0,
 ) -> str:
     fig, ax = plt.subplots(figsize=(10, 5), dpi=110)
     fig.patch.set_facecolor("#11161d")
     ax.set_facecolor("#11161d")
 
-    all_closes = [c.close for c in candles]
+    all_closes = np.array([c.close for c in candles], dtype=float)
     plot_count = min(35, len(candles))
     start_idx = len(candles) - plot_count
     plot_candles = candles[start_idx:]
@@ -40,29 +41,25 @@ def generate_trade_chart_base64(
     # Dibujar velas japonesas
     for idx, c in enumerate(plot_candles):
         color = "#26a69a" if c.close >= c.open else "#ef5350"
-        ax.plot([idx, idx], [c.low, c.high], color=color, linewidth=1.1)
+        # Destacar la vela Marubozu señal (penúltima vela)
+        edge = "#ffeb3b" if idx == n_candles - 2 else color
+        lw = 1.8 if idx == n_candles - 2 else 1.1
+        ax.plot([idx, idx], [c.low, c.high], color=edge, linewidth=lw)
         body_low = min(c.open, c.close)
         body_h = max(abs(c.close - c.open), 1e-6)
-        ax.bar(idx, body_h, bottom=body_low, width=0.6, color=color, edgecolor=color)
+        ax.bar(idx, body_h, bottom=body_low, width=0.6, color=color, edgecolor=edge, linewidth=lw)
 
-    # Dibujar Bandas de Bollinger (20, 2.5) sobre las velas
-    bb_x, bb_up, bb_mid, bb_lo = [], [], [], []
-    for idx in range(n_candles):
-        full_i = start_idx + idx
-        if full_i + 1 >= config.BB_PERIOD:
-            win = np.array(all_closes[full_i + 1 - config.BB_PERIOD: full_i + 1], dtype=float)
-            m = float(np.mean(win))
-            s = float(np.std(win, ddof=0))
-            bb_x.append(idx)
-            bb_mid.append(m)
-            bb_up.append(m + config.BB_STD_DEV * s)
-            bb_lo.append(m - config.BB_STD_DEV * s)
-
-    if bb_x:
-        ax.plot(bb_x, bb_up, color="#ffa726", linestyle="--", linewidth=1.2, label=f"BB Superior ({config.BB_PERIOD}, {config.BB_STD_DEV})")
-        ax.plot(bb_x, bb_mid, color="#78909c", linestyle=":", linewidth=1.0, label="BB Media")
-        ax.plot(bb_x, bb_lo, color="#ffa726", linestyle="--", linewidth=1.2, label="BB Inferior")
-        ax.fill_between(bb_x, bb_lo, bb_up, color="#ffa726", alpha=0.06)
+    # Dibujar EMA(20)
+    if len(all_closes) >= config.EMA_PERIOD:
+        alpha = 2.0 / (config.EMA_PERIOD + 1)
+        ema_full = np.full(len(all_closes), np.nan)
+        ema_full[config.EMA_PERIOD - 1] = float(np.mean(all_closes[:config.EMA_PERIOD]))
+        for i in range(config.EMA_PERIOD, len(all_closes)):
+            ema_full[i] = alpha * all_closes[i] + (1.0 - alpha) * ema_full[i - 1]
+        ema_plot = ema_full[start_idx:]
+        valid = ~np.isnan(ema_plot)
+        if np.any(valid):
+            ax.plot(np.arange(n_candles)[valid], ema_plot[valid], color="#ffa726", linewidth=1.6, label=f"EMA({config.EMA_PERIOD})")
 
     # Trayectoria de ticks durante los 2 minutos del contrato
     if trade_ticks:
@@ -82,9 +79,9 @@ def generate_trade_chart_base64(
     result_txt = "GANADA" if won else "PERDIDA"
     title_color = "#00e676" if won else "#ff5252"
     ax.set_title(
-        f"{symbol} | TOUCH {direction} | RSI {rsi:.1f} | Intento {attempt}/4 | Stake ${stake:.2f} | {result_txt} ({pnl_trade:+.2f}$)",
+        f"{symbol} | TOUCH {direction} | Marubozu {atr_mult:.1f}x ATR ({body_pct:.0f}%) | Intento {attempt}/4 | Stake ${stake:.2f} | {result_txt} ({pnl_trade:+.2f}$)",
         color=title_color,
-        fontsize=10.5,
+        fontsize=10.0,
         fontweight="bold",
         pad=10,
     )

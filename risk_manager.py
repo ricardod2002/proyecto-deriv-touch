@@ -30,6 +30,8 @@ class RiskManager:
     def _update_trailing_stop(self) -> None:
         if self.daily_target <= 0:
             return
+
+        # 1. Escalones iniciales (+60% -> BE, +80% -> +50%, +100% -> +75%)
         for trigger_ratio, floor_ratio in config.TRAILING_LEVELS:
             if self.pnl_daily >= self.daily_target * trigger_ratio:
                 new_floor = round(self.daily_target * floor_ratio, 2)
@@ -37,13 +39,23 @@ class RiskManager:
                     self.stop_floor = new_floor
                     self.trailing_active = True
 
+        # 2. Escalones progresivos sin techo fijo más allá de +100%
+        if self.pnl_daily > self.daily_target:
+            step_size = self.daily_target * config.TRAILING_EXTRA_STEP_TRIGGER
+            if step_size > 0:
+                extra_steps = int((self.pnl_daily - self.daily_target) // step_size)
+                if extra_steps >= 1:
+                    base_lock = config.TRAILING_LEVELS[-1][1]  # 0.75
+                    dynamic_floor = round(
+                        self.daily_target * (base_lock + extra_steps * config.TRAILING_EXTRA_STEP_LOCK),
+                        2,
+                    )
+                    if dynamic_floor > self.stop_floor:
+                        self.stop_floor = dynamic_floor
+                        self.trailing_active = True
+
     def check_day_status(self) -> DayStatus:
         if self.closed:
-            return DayStatus(True, self.close_reason)
-
-        if self.pnl_daily >= self.daily_target - 0.01:
-            self.closed = True
-            self.close_reason = "META_DIARIA_ALCANZADA"
             return DayStatus(True, self.close_reason)
 
         remaining_buffer = self.pnl_daily - self.stop_floor
@@ -56,7 +68,9 @@ class RiskManager:
 
         if self.attempt > len(config.LADDER_WEIGHTS):
             self.closed = True
-            self.close_reason = "ESCALERA_4_INTENTOS_AGOTADA"
+            self.close_reason = (
+                "TRAILING_STOP_ALCANZADO" if self.trailing_active else "ESCALERA_4_INTENTOS_AGOTADA"
+            )
             return DayStatus(True, self.close_reason)
 
         return DayStatus(False, "")
@@ -66,31 +80,19 @@ class RiskManager:
         if status.closed:
             return None
 
-        # 1. Stake base según escalera de 4 intentos
+        # 1. Stake base según escalera break-even de 4 intentos
         weight = config.LADDER_WEIGHTS[self.attempt - 1]
         ladder_stake = self.daily_risk * weight
 
-        # 2. Recorte cerca de la meta diaria: min(stake_escalera, F / payout_neto)
-        remaining_to_target = max(0.0, self.daily_target - self.pnl_daily)
-        effective_ratio = max(net_payout_ratio, 0.1)
-        target_cap_stake = remaining_to_target / effective_ratio
-        stake = min(ladder_stake, target_cap_stake)
-
-        # 3. Protección de piso (Stop diario o Trailing Stop): nunca arriesgar más de la distancia al piso
+        # 2. Protección estricta de piso (Stop diario o Trailing Stop progresivo)
         max_allowed_risk = max(0.0, self.pnl_daily - self.stop_floor)
-        stake = min(stake, max_allowed_risk)
+        stake = round(min(ladder_stake, max_allowed_risk), 2)
 
-        stake = round(stake, 2)
         if stake < config.MIN_STAKE:
-            # Si falta menos de lo que cubre el stake mínimo, cerrar el día
-            if remaining_to_target <= config.MIN_STAKE * effective_ratio:
-                self.closed = True
-                self.close_reason = "META_DIARIA_ALCANZADA"
-            else:
-                self.closed = True
-                self.close_reason = (
-                    "TRAILING_STOP_ALCANZADO" if self.trailing_active else "STOP_DIARIO_ALCANZADO"
-                )
+            self.closed = True
+            self.close_reason = (
+                "TRAILING_STOP_ALCANZADO" if self.trailing_active else "STOP_DIARIO_ALCANZADO"
+            )
             return None
 
         return stake
