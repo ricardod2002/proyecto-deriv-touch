@@ -43,4 +43,4 @@ jobs:
           RIESGO_DIARIO: ${{ github.event.inputs.riesgo_diario || vars.RIESGO_DIARIO || '50' }}
           META_DIARIA: ${{ github.event.inputs.meta_diaria || vars.META_DIARIA || '50' }}
           MAX_SESSION_HOURS: ${{ github.event.inputs.max_session_hours || '5.5' }}
-        run: python main.py
+        run: python -u main.py
