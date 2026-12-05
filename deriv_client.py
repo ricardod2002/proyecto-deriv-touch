@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Dict, List, Optional
 import websockets
@@ -31,6 +32,8 @@ class DerivPublicClient:
         self._closing = False
         self._subscribed_symbols: List[str] = []
         self.pip_sizes: Dict[str, int] = {}
+        self.last_tick_ts: float = time.time()
+        self.tick_count: int = 0
 
     async def connect(self) -> None:
         self._closing = False
@@ -52,6 +55,14 @@ class DerivPublicClient:
     def set_tick_callback(self, cb: Callable[[str, float, int], Awaitable[None]]) -> None:
         self._tick_callback = cb
 
+    async def force_reconnect(self) -> None:
+        """Cierra el socket actual para que _read_loop reconecte y resuscriba automáticamente."""
+        if self.ws is not None:
+            try:
+                await asyncio.wait_for(self.ws.close(), timeout=5.0)
+            except Exception:
+                pass
+
     async def _keepalive_loop(self) -> None:
         """Envía {"ping": 1} cada 25s para que Deriv nunca cierre la conexión por inactividad."""
         try:
@@ -59,7 +70,7 @@ class DerivPublicClient:
                 await asyncio.sleep(25)
                 if self._connected.is_set() and self.ws is not None:
                     try:
-                        await self.ws.send(json.dumps({"ping": 1}))
+                        await asyncio.wait_for(self.ws.send(json.dumps({"ping": 1})), timeout=8.0)
                     except Exception:
                         pass
         except asyncio.CancelledError:
@@ -78,6 +89,8 @@ class DerivPublicClient:
 
                     if msg.get("msg_type") == "tick" and "tick" in msg and self._tick_callback:
                         t = msg["tick"]
+                        self.last_tick_ts = time.time()
+                        self.tick_count += 1
                         if "pip_size" in t:
                             self.pip_sizes[t["symbol"]] = int(t["pip_size"])
                         asyncio.create_task(

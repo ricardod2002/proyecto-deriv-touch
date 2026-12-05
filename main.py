@@ -115,15 +115,24 @@ class PaperTradingBot:
                 await asyncio.sleep(1.0)
                 now = time.time()
 
-                # Latido informativo cada 30 minutos
-                if now - last_heartbeat >= 1800:
+                # Latido informativo cada 15 minutos
+                if now - last_heartbeat >= 900:
                     last_heartbeat = now
+                    tick_age = int(now - self.client.last_tick_ts)
                     logger.info(
-                        "Bot activo escaneando 10 mercados | Ops hoy: %d | P&L Diario: $%.2f | Stop Piso: $%.2f",
+                        "Bot activo escaneando 10 mercados | Ops hoy: %d | P&L Diario: $%.2f | Stop Piso: $%.2f | Ticks: %d (último hace %ds)",
                         self.risk.total_trades,
                         self.risk.pnl_daily,
                         self.risk.stop_floor,
+                        self.client.tick_count,
+                        tick_age,
                     )
+
+                # Watchdog: si pasan más de 90s sin ningún tick, forzar reconexión WebSocket
+                if now - self.client.last_tick_ts > 90:
+                    logger.warning("Sin ticks durante >90s. Forzando reconexión WebSocket...")
+                    self.client.last_tick_ts = now
+                    await self.client.force_reconnect()
 
                 # Si hay operación abierta y expiró el tiempo de 2 minutos sin tocar barrera -> PERDIDA
                 if self.active_trade and now >= self.active_trade.end_ts:
@@ -281,28 +290,34 @@ class PaperTradingBot:
         img_name = f"{today_ccs_str()}_{trade.signal.symbol}_{trade.signal.direction}_{result_str}.png"
 
         try:
-            resp = await asyncio.to_thread(
-                send_trade_to_sheets,
-                {
-                    "timestamp": ts_str,
-                    "symbol": trade.signal.symbol,
-                    "direction": f"TOUCH {trade.signal.direction}",
-                    "attempt": trade.attempt,
-                    "stake": trade.stake,
-                    "barrier": f"{trade.quote.barrier_offset} ({trade.quote.barrier_price:.4f})",
-                    "result": result_str,
-                    "pnl_trade": pnl_trade,
-                    "pnl_daily": self.risk.pnl_daily,
-                    "image_base64": img_b64,
-                    "image_name": img_name,
-                },
+            resp = await asyncio.wait_for(
+                asyncio.to_thread(
+                    send_trade_to_sheets,
+                    {
+                        "timestamp": ts_str,
+                        "symbol": trade.signal.symbol,
+                        "direction": f"TOUCH {trade.signal.direction}",
+                        "attempt": trade.attempt,
+                        "stake": trade.stake,
+                        "barrier": f"{trade.quote.barrier_offset} ({trade.quote.barrier_price:.4f})",
+                        "result": result_str,
+                        "pnl_trade": pnl_trade,
+                        "pnl_daily": self.risk.pnl_daily,
+                        "image_base64": img_b64,
+                        "image_name": img_name,
+                    },
+                ),
+                timeout=35.0,
             )
             logger.info("Registrado en Google Sheets: %s", resp)
         except Exception as exc:
             logger.error("Error enviando trade a Google Sheets: %s", exc)
 
         try:
-            await asyncio.to_thread(save_daily_state, today_ccs_str(), self.risk.to_dict())
+            await asyncio.wait_for(
+                asyncio.to_thread(save_daily_state, today_ccs_str(), self.risk.to_dict()),
+                timeout=25.0,
+            )
         except Exception as exc:
             logger.error("Error guardando estado diario: %s", exc)
 

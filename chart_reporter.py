@@ -79,7 +79,7 @@ def generate_trade_chart_base64(
     result_txt = "GANADA" if won else "PERDIDA"
     title_color = "#00e676" if won else "#ff5252"
     ax.set_title(
-        f"{symbol} | TOUCH {direction} | Marubozu {atr_mult:.1f}x ATR ({body_pct:.0f}%) | Intento {attempt}/4 | Stake ${stake:.2f} | {result_txt} ({pnl_trade:+.2f}$)",
+        f"{symbol} | TOUCH {direction} | Marubozu {atr_mult:.1f}x ATR ({body_pct:.0f}%) | Intento {attempt}/4 | Stake {stake:.2f} USD | {result_txt} ({pnl_trade:+.2f} USD)",
         color=title_color,
         fontsize=10.0,
         fontweight="bold",
