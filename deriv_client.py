@@ -98,6 +98,10 @@ class DerivPublicClient:
                                 t["symbol"], float(t["quote"]), int(t["epoch"])
                             )
                         )
+                # Si Deriv cierra el socket limpiamente (código 1000/1001), `async for` termina SIN excepción.
+                # Sin este raise, `while not self._closing` entraría en un bucle infinito a 100% CPU congelando todo.
+                if not self._closing:
+                    raise ConnectionError("WebSocket cerrado limpiamente por Deriv")
             except asyncio.CancelledError:
                 return
             except Exception as exc:
